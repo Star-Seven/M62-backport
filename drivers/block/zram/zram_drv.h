@@ -62,6 +62,7 @@ enum zram_pageflags {
 	/* bits 36 and 37 are used to store compression priority */
 	ZRAM_COMP_PRIORITY_BIT1,
 	ZRAM_COMP_PRIORITY_BIT2,
+	ZRAM_COLD,	/* aged by zstd recompress, not by RAM Plus */
 
 	__NR_ZRAM_PAGEFLAGS,
 };
