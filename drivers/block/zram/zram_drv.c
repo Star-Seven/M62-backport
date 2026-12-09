@@ -3475,11 +3475,265 @@ static void zram_destroy_comps(struct zram *zram)
 	zram->num_active_comps = 0;
 }
 
+#ifdef CONFIG_ZRAM_MULTI_COMP
+/* Cold swap stays on lz4 until it has not been touched for this long. */
+#define ZRAM_RECOMP_AGE		(10 * 60 * HZ)
+#define ZRAM_RECOMP_FIRST	(60 * HZ)
+#define ZRAM_RECOMP_THRESHOLD	2048U
+#define ZRAM_RECOMP_SCAN	8192U
+#define ZRAM_RECOMP_BUDGET	32U
+
+/*
+ * Slot lock is a bit spinlock, so the copy-out happens under it and the
+ * decompress, zstd compress and zs_malloc run after it is dropped.
+ * Returns 1 if the page moved to zstd, 0 if it was left alone, -ENOMEM
+ * if the new object could not be allocated.
+ */
+static int zram_recompress_cold(struct zram *zram, u32 index, struct page *page,
+				void *snap, u32 threshold)
+{
+	struct zcomp_strm *zstrm;
+	unsigned long handle_old, handle_new;
+	unsigned int comp_len_old, comp_len_new;
+	unsigned int class_index_old, class_index_new;
+	u32 prio_old;
+	void *src, *dst;
+	int ret;
+
+	zram_slot_lock(zram, index);
+	if (!zram_allocated(zram, index) ||
+	    !zram_test_flag(zram, index, ZRAM_IDLE) ||
+	    zram_test_flag(zram, index, ZRAM_WB) ||
+	    zram_test_flag(zram, index, ZRAM_UNDER_WB) ||
+	    zram_test_flag(zram, index, ZRAM_UNDER_PPR) ||
+	    zram_test_flag(zram, index, ZRAM_SAME) ||
+	    zram_test_flag(zram, index, ZRAM_INCOMPRESSIBLE) ||
+	    zram_get_priority(zram, index) != ZRAM_PRIMARY_COMP) {
+		zram_slot_unlock(zram, index);
+		return 0;
+	}
+
+	handle_old = zram_get_handle(zram, index);
+	comp_len_old = zram_get_obj_size(zram, index);
+	prio_old = zram_get_priority(zram, index);
+	if (!handle_old || comp_len_old < threshold || comp_len_old > PAGE_SIZE) {
+		zram_slot_unlock(zram, index);
+		return 0;
+	}
+
+	src = zs_map_object(zram->mem_pool, handle_old, ZS_MM_RO);
+	memcpy(snap, src, comp_len_old);
+	zs_unmap_object(zram->mem_pool, handle_old);
+	zram_slot_unlock(zram, index);
+
+	if (comp_len_old == PAGE_SIZE) {
+		dst = kmap_atomic(page);
+		memcpy(dst, snap, PAGE_SIZE);
+		kunmap_atomic(dst);
+	} else {
+		zstrm = zcomp_stream_get(zram->comps[prio_old]);
+		dst = kmap_atomic(page);
+		ret = zcomp_decompress(zstrm, snap, comp_len_old, dst);
+		kunmap_atomic(dst);
+		zcomp_stream_put(zram->comps[prio_old]);
+		if (ret)
+			return 0;
+	}
+
+	class_index_old = zs_lookup_class_index(zram->mem_pool, comp_len_old);
+	zstrm = zcomp_stream_get(zram->comps[ZRAM_SECONDARY_COMP]);
+	src = kmap_atomic(page);
+	ret = zcomp_compress(zstrm, src, &comp_len_new);
+	kunmap_atomic(src);
+	if (ret) {
+		zcomp_stream_put(zram->comps[ZRAM_SECONDARY_COMP]);
+		return 0;
+	}
+
+	class_index_new = zs_lookup_class_index(zram->mem_pool, comp_len_new);
+	if (class_index_new >= class_index_old) {
+		zcomp_stream_put(zram->comps[ZRAM_SECONDARY_COMP]);
+		zram_slot_lock(zram, index);
+		if (zram_get_handle(zram, index) == handle_old)
+			zram_set_flag(zram, index, ZRAM_INCOMPRESSIBLE);
+		zram_slot_unlock(zram, index);
+		return 0;
+	}
+
+	memcpy(snap, zstrm->buffer, comp_len_new);
+	zcomp_stream_put(zram->comps[ZRAM_SECONDARY_COMP]);
+
+	handle_new = zs_malloc(zram->mem_pool, comp_len_new,
+			       __GFP_KSWAPD_RECLAIM | __GFP_NOWARN |
+			       __GFP_HIGHMEM | __GFP_MOVABLE);
+	if (!handle_new)
+		return -ENOMEM;
+
+	dst = zs_map_object(zram->mem_pool, handle_new, ZS_MM_WO);
+	memcpy(dst, snap, comp_len_new);
+	zs_unmap_object(zram->mem_pool, handle_new);
+
+	zram_slot_lock(zram, index);
+	if (!zram_allocated(zram, index) ||
+	    zram_get_handle(zram, index) != handle_old ||
+	    zram_get_obj_size(zram, index) != comp_len_old ||
+	    !zram_test_flag(zram, index, ZRAM_IDLE)) {
+		zram_slot_unlock(zram, index);
+		zs_free(zram->mem_pool, handle_new);
+		return 0;
+	}
+
+	if (zram_test_flag(zram, index, ZRAM_HUGE)) {
+		zram_clear_flag(zram, index, ZRAM_HUGE);
+		atomic64_dec(&zram->stats.huge_pages);
+	}
+	zs_free(zram->mem_pool, handle_old);
+	atomic64_sub(comp_len_old, &zram->stats.compr_data_size);
+	zram_set_handle(zram, index, handle_new);
+	zram_set_obj_size(zram, index, comp_len_new);
+	zram_set_priority(zram, index, ZRAM_SECONDARY_COMP);
+	zram_clear_flag(zram, index, ZRAM_INCOMPRESSIBLE);
+	atomic64_add(comp_len_new, &zram->stats.compr_data_size);
+	zram_slot_unlock(zram, index);
+	return 1;
+}
+
+static void zram_recomp_schedule(struct zram *zram, unsigned long delay)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&zram->recomp_lock, flags);
+	if (!zram->recomp_stop)
+		schedule_delayed_work(&zram->recomp_work, delay);
+	spin_unlock_irqrestore(&zram->recomp_lock, flags);
+}
+
+static void zram_recomp_stop(struct zram *zram)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&zram->recomp_lock, flags);
+	zram->recomp_stop = true;
+	spin_unlock_irqrestore(&zram->recomp_lock, flags);
+}
+
+static void zram_recomp_cancel(struct zram *zram)
+{
+	zram_recomp_stop(zram);
+	cancel_delayed_work_sync(&zram->recomp_work);
+}
+
+static void zram_recomp_work_fn(struct work_struct *work)
+{
+	struct zram *zram = container_of(to_delayed_work(work), struct zram,
+					 recomp_work);
+	unsigned long nr_pages, index;
+	unsigned int scanned = 0, budget = 0;
+	struct page *page = NULL;
+	void *snap = NULL;
+	int ret = 0;
+
+	if (zram->recomp_stop)
+		return;
+
+	if (!down_read_trylock(&zram->init_lock)) {
+		zram_recomp_schedule(zram, HZ);
+		return;
+	}
+	if (zram->recomp_stop || !init_done(zram) ||
+	    !zram->comps[ZRAM_SECONDARY_COMP]) {
+		up_read(&zram->init_lock);
+		return;
+	}
+
+	nr_pages = zram->disksize >> PAGE_SHIFT;
+	if (zram->recomp_mark) {
+		for (index = 0; index < nr_pages; index++) {
+			if (zram->recomp_stop)
+				break;
+			zram_slot_lock(zram, index);
+			if (zram_allocated(zram, index) &&
+			    !zram_test_flag(zram, index, ZRAM_UNDER_WB))
+				zram_set_flag(zram, index, ZRAM_IDLE);
+			zram_slot_unlock(zram, index);
+			if ((index & 1023) == 0)
+				cond_resched();
+		}
+		zram->recomp_mark = false;
+		zram->recomp_cursor = 0;
+		zram->recomp_changed = 0;
+		up_read(&zram->init_lock);
+		if (!zram->recomp_stop)
+			zram_recomp_schedule(zram, ZRAM_RECOMP_AGE);
+		return;
+	}
+
+	page = alloc_page(GFP_KERNEL | __GFP_NOWARN);
+	snap = kmalloc(PAGE_SIZE, GFP_KERNEL | __GFP_NOWARN);
+	if (!page || !snap) {
+		ret = -ENOMEM;
+		goto out;
+	}
+
+	while (zram->recomp_cursor < nr_pages && scanned < ZRAM_RECOMP_SCAN &&
+	       budget < ZRAM_RECOMP_BUDGET) {
+		u32 slot = zram->recomp_cursor;
+
+		if (zram->recomp_stop)
+			break;
+		ret = zram_recompress_cold(zram, slot, page, snap,
+					   ZRAM_RECOMP_THRESHOLD);
+		if (ret < 0)
+			break;
+		zram->recomp_cursor++;
+		scanned++;
+		if (ret > 0) {
+			zram->recomp_changed++;
+			budget++;
+		}
+		cond_resched();
+	}
+
+out:
+	if (page)
+		__free_page(page);
+	kfree(snap);
+	if (zram->recomp_stop) {
+		up_read(&zram->init_lock);
+		return;
+	}
+	if (ret < 0) {
+		up_read(&zram->init_lock);
+		zram_recomp_schedule(zram, HZ);
+		return;
+	}
+	if (zram->recomp_cursor >= nr_pages) {
+		if (zram->recomp_changed)
+			pr_info("%s: recompressed %u cold pages with zstd\n",
+				zram->disk->disk_name, zram->recomp_changed);
+		zram->recomp_mark = true;
+		zram->recomp_cursor = 0;
+		up_read(&zram->init_lock);
+		zram_recomp_schedule(zram, ZRAM_RECOMP_AGE);
+		return;
+	}
+	up_read(&zram->init_lock);
+	zram_recomp_schedule(zram, 1);
+}
+#endif
+
 static void zram_reset_device(struct zram *zram)
 {
 	u64 disksize;
 
+#ifdef CONFIG_ZRAM_MULTI_COMP
+	zram_recomp_cancel(zram);
+#endif
 	down_write(&zram->init_lock);
+#ifdef CONFIG_ZRAM_MULTI_COMP
+	zram_recomp_stop(zram);
+	cancel_delayed_work(&zram->recomp_work);
+#endif
 
 	zram->limit_pages = 0;
 
@@ -3551,6 +3805,20 @@ static ssize_t disksize_store(struct device *dev,
 	set_capacity(zram->disk, zram->disksize >> SECTOR_SHIFT);
 
 	revalidate_disk(zram->disk);
+#ifdef CONFIG_ZRAM_MULTI_COMP
+	{
+		unsigned long flags;
+
+		spin_lock_irqsave(&zram->recomp_lock, flags);
+		zram->recomp_stop = false;
+		zram->recomp_mark = true;
+		zram->recomp_cursor = 0;
+		zram->recomp_changed = 0;
+		spin_unlock_irqrestore(&zram->recomp_lock, flags);
+	}
+	if (zram->comps[ZRAM_SECONDARY_COMP])
+		zram_recomp_schedule(zram, ZRAM_RECOMP_FIRST);
+#endif
 	up_write(&zram->init_lock);
 
 	return len;
@@ -3777,14 +4045,23 @@ static int zram_add(void)
 	if (ZRAM_LOGICAL_BLOCK_SIZE == PAGE_SIZE)
 		blk_queue_max_write_zeroes_sectors(zram->disk->queue, UINT_MAX);
 
+#ifdef CONFIG_ZRAM_MULTI_COMP
+	INIT_DELAYED_WORK(&zram->recomp_work, zram_recomp_work_fn);
+	spin_lock_init(&zram->recomp_lock);
+#endif
+	zram->comp_algs[ZRAM_PRIMARY_COMP] = default_compressor;
+	zram->num_active_comps = 0;
+#ifdef CONFIG_ZRAM_MULTI_COMP
+	if (zcomp_available_algorithm("zstd") &&
+	    !comp_algorithm_set(zram, ZRAM_SECONDARY_COMP, "zstd"))
+		pr_info("%s: secondary compressor zstd\n", zram->disk->disk_name);
+#endif
+
 	zram->disk->queue->backing_dev_info->capabilities |=
 					BDI_CAP_STABLE_WRITES;
 
 	disk_to_dev(zram->disk)->groups = zram_disk_attr_groups;
 	add_disk(zram->disk);
-
-	zram->comp_algs[ZRAM_PRIMARY_COMP] = default_compressor;
-	zram->num_active_comps = 0;
 
 	zram_debugfs_register(zram);
 	pr_info("Added device: %s\n", zram->disk->disk_name);

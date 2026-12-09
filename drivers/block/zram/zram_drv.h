@@ -216,5 +216,13 @@ struct zram {
 	unsigned long *blk_bitmap;
 	struct mutex blk_bitmap_lock;
 #endif
+#ifdef CONFIG_ZRAM_MULTI_COMP
+	struct delayed_work recomp_work;
+	spinlock_t recomp_lock;
+	u32 recomp_cursor;
+	u32 recomp_changed;
+	bool recomp_mark;
+	bool recomp_stop;
+#endif
 };
 #endif
